@@ -12,12 +12,20 @@ interface CommentCountRow extends QueryResultRow {
   count: number;
 }
 
+interface CommentIdRow extends QueryResultRow {
+  id: string;
+}
+
 const sessionTokens = {
   admin: "a".repeat(43),
   manager: "b".repeat(43),
   member: "c".repeat(43),
   otherOrganization: "d".repeat(43),
 } as const;
+
+function encodeCursor(payload: unknown): string {
+  return Buffer.from(JSON.stringify(payload)).toString("base64url");
+}
 
 function hashSessionToken(sessionToken: string): string {
   return createHash("sha256").update(sessionToken).digest("hex");
@@ -48,6 +56,20 @@ async function countTaskComments(taskId: string): Promise<number> {
   );
 
   return result.rows[0]?.count ?? 0;
+}
+
+async function commentIds(taskId: string): Promise<string[]> {
+  const result = await databasePool.query<CommentIdRow>(
+    `
+      SELECT id::text AS id
+      FROM task_comments
+      WHERE task_id = $1::bigint
+      ORDER BY created_at ASC, id ASC
+    `,
+    [taskId],
+  );
+
+  return result.rows.map((row) => row.id);
 }
 
 async function seedOrganizationsAndTasks(): Promise<void> {
@@ -153,7 +175,52 @@ describe("task comment database contract", () => {
       .set("Cookie", `sid=${sessionTokens.member}`);
 
     expect(response.status).toBe(200);
-    expect(response.body).toEqual({ data: [] });
+    expect(response.body).toEqual({
+      data: {
+        comments: [],
+        nextCursor: null,
+      },
+    });
+  });
+
+  it("rejects a year-zero cursor instead of passing it to PostgreSQL", async () => {
+    const cursor = encodeCursor({
+      v: 1,
+      taskId: "500",
+      createdAt: "0000-01-01T00:00:00.000000Z",
+      id: "901",
+    });
+
+    const response = await request(app)
+      .get("/tasks/500/comments")
+      .query({ cursor })
+      .set("Cookie", `sid=${sessionTokens.member}`);
+
+    expect(response.status).toBe(400);
+    expect(response.body.error.code).toBe("VALIDATION_ERROR");
+  });
+
+  it.each([
+    ["ADMIN", sessionTokens.admin],
+    ["MANAGER", sessionTokens.manager],
+    ["MEMBER", sessionTokens.member],
+  ])("allows an authenticated %s to list comments", async (_role, sessionToken) => {
+    await databasePool.query(`
+      INSERT INTO task_comments (id, task_id, author_id, body, created_at)
+      VALUES (901, 500, 1, 'Visible to every role', '2030-01-01T12:00:00Z');
+    `);
+
+    const response = await request(app)
+      .get("/tasks/500/comments")
+      .set("Cookie", `sid=${sessionToken}`);
+
+    expect(response.status).toBe(200);
+    expect(response.body.data.comments).toEqual([
+      expect.objectContaining({
+        id: "901",
+        body: "Visible to every role",
+      }),
+    ]);
   });
 
   it("lists comments by creation time and then id", async () => {
@@ -170,7 +237,7 @@ describe("task comment database contract", () => {
       .set("Cookie", `sid=${sessionTokens.member}`);
 
     expect(response.status).toBe(200);
-    expect(response.body.data).toEqual([
+    expect(response.body.data.comments).toEqual([
       {
         id: "901",
         taskId: "500",
@@ -193,6 +260,212 @@ describe("task comment database contract", () => {
         createdAt: "2030-01-02T12:00:00.000Z",
       },
     ]);
+    expect(response.body.data.nextCursor).toBeNull();
+  });
+
+  it("uses a default page size of 20 and returns the remaining comment through its cursor", async () => {
+    await databasePool.query(`
+      INSERT INTO task_comments (id, task_id, author_id, body, created_at)
+      SELECT
+        900 + sequence,
+        500,
+        1,
+        'Comment ' || sequence,
+        '2030-01-01T00:00:00Z'::timestamptz + sequence * INTERVAL '1 second'
+      FROM generate_series(1, 21) AS sequence;
+    `);
+
+    const firstPage = await request(app)
+      .get("/tasks/500/comments")
+      .set("Cookie", `sid=${sessionTokens.member}`);
+
+    expect(firstPage.status).toBe(200);
+    expect(firstPage.body.data.comments).toHaveLength(20);
+    expect(firstPage.body.data.comments[0].id).toBe("901");
+    expect(firstPage.body.data.comments[19].id).toBe("920");
+    expect(firstPage.body.data.nextCursor).toEqual(expect.any(String));
+
+    const secondPage = await request(app)
+      .get("/tasks/500/comments")
+      .query({ cursor: firstPage.body.data.nextCursor })
+      .set("Cookie", `sid=${sessionTokens.member}`);
+
+    expect(secondPage.status).toBe(200);
+    expect(secondPage.body.data).toEqual({
+      comments: [expect.objectContaining({ id: "921", body: "Comment 21" })],
+      nextCursor: null,
+    });
+  });
+
+  it.each([1, 100])("honors an explicit page size of %i", async (limit) => {
+    await databasePool.query(`
+      INSERT INTO task_comments (task_id, author_id, body, created_at)
+      SELECT
+        500,
+        1,
+        'Comment ' || sequence,
+        '2030-01-01T00:00:00Z'::timestamptz + sequence * INTERVAL '1 second'
+      FROM generate_series(1, 101) AS sequence;
+    `);
+
+    const response = await request(app)
+      .get("/tasks/500/comments")
+      .query({ limit })
+      .set("Cookie", `sid=${sessionTokens.member}`);
+
+    expect(response.status).toBe(200);
+    expect(response.body.data.comments).toHaveLength(limit);
+    expect(response.body.data.nextCursor).toEqual(expect.any(String));
+  });
+
+  it("traverses multiple pages without gaps or duplicates", async () => {
+    await databasePool.query(`
+      INSERT INTO task_comments (id, task_id, author_id, body, created_at)
+      SELECT
+        900 + sequence,
+        500,
+        1,
+        'Comment ' || sequence,
+        '2030-01-01T00:00:00Z'::timestamptz + sequence * INTERVAL '1 second'
+      FROM generate_series(1, 7) AS sequence;
+    `);
+
+    const expectedIds = await commentIds("500");
+    const receivedIds: string[] = [];
+    let cursor: string | null = null;
+
+    do {
+      const response = await request(app)
+        .get("/tasks/500/comments")
+        .query(cursor ? { limit: 3, cursor } : { limit: 3 })
+        .set("Cookie", `sid=${sessionTokens.member}`);
+
+      expect(response.status).toBe(200);
+      receivedIds.push(
+        ...response.body.data.comments.map((comment: { id: string }) => comment.id),
+      );
+      cursor = response.body.data.nextCursor;
+    } while (cursor !== null);
+
+    expect(receivedIds).toEqual(expectedIds);
+    expect(new Set(receivedIds).size).toBe(expectedIds.length);
+  });
+
+  it("uses comment id to paginate records with equal timestamps", async () => {
+    await databasePool.query(`
+      INSERT INTO task_comments (id, task_id, author_id, body, created_at)
+      VALUES
+        (903, 500, 1, 'Third', '2030-01-01T12:00:00.123456Z'),
+        (901, 500, 1, 'First', '2030-01-01T12:00:00.123456Z'),
+        (902, 500, 1, 'Second', '2030-01-01T12:00:00.123456Z');
+    `);
+
+    const firstPage = await request(app)
+      .get("/tasks/500/comments")
+      .query({ limit: 2 })
+      .set("Cookie", `sid=${sessionTokens.member}`);
+    const secondPage = await request(app)
+      .get("/tasks/500/comments")
+      .query({ limit: 2, cursor: firstPage.body.data.nextCursor })
+      .set("Cookie", `sid=${sessionTokens.member}`);
+
+    expect(firstPage.status).toBe(200);
+    expect(secondPage.status).toBe(200);
+    expect(firstPage.body.data.comments.map((comment: { id: string }) => comment.id)).toEqual([
+      "901",
+      "902",
+    ]);
+    expect(secondPage.body.data.comments.map((comment: { id: string }) => comment.id)).toEqual([
+      "903",
+    ]);
+    expect(secondPage.body.data.nextCursor).toBeNull();
+  });
+
+  it("retains sub-millisecond timestamp precision across page boundaries", async () => {
+    await databasePool.query(`
+      INSERT INTO task_comments (id, task_id, author_id, body, created_at)
+      VALUES
+        (901, 500, 1, 'Microsecond 456', '2030-01-01T12:00:00.123456Z'),
+        (902, 500, 1, 'Microsecond 789', '2030-01-01T12:00:00.123789Z');
+    `);
+
+    const firstPage = await request(app)
+      .get("/tasks/500/comments")
+      .query({ limit: 1 })
+      .set("Cookie", `sid=${sessionTokens.member}`);
+    const secondPage = await request(app)
+      .get("/tasks/500/comments")
+      .query({ limit: 1, cursor: firstPage.body.data.nextCursor })
+      .set("Cookie", `sid=${sessionTokens.member}`);
+
+    expect(firstPage.status).toBe(200);
+    expect(secondPage.status).toBe(200);
+    expect(firstPage.body.data.comments).toEqual([
+      expect.objectContaining({ id: "901", body: "Microsecond 456" }),
+    ]);
+    expect(secondPage.body.data.comments).toEqual([
+      expect.objectContaining({ id: "902", body: "Microsecond 789" }),
+    ]);
+    expect(secondPage.body.data.nextCursor).toBeNull();
+  });
+
+  it("returns an empty successful page when a valid cursor is now after the last record", async () => {
+    await databasePool.query(`
+      INSERT INTO task_comments (id, task_id, author_id, body, created_at)
+      VALUES
+        (901, 500, 1, 'First', '2030-01-01T12:00:00Z'),
+        (902, 500, 1, 'Second', '2030-01-02T12:00:00Z');
+    `);
+
+    const firstPage = await request(app)
+      .get("/tasks/500/comments")
+      .query({ limit: 1 })
+      .set("Cookie", `sid=${sessionTokens.member}`);
+
+    await databasePool.query("DELETE FROM task_comments WHERE id = 902");
+
+    const emptyPage = await request(app)
+      .get("/tasks/500/comments")
+      .query({ limit: 1, cursor: firstPage.body.data.nextCursor })
+      .set("Cookie", `sid=${sessionTokens.member}`);
+
+    expect(emptyPage.status).toBe(200);
+    expect(emptyPage.body.data).toEqual({ comments: [], nextCursor: null });
+  });
+
+  it("includes later comments on the next page without repeating earlier comments", async () => {
+    await databasePool.query(`
+      INSERT INTO task_comments (id, task_id, author_id, body, created_at)
+      VALUES
+        (901, 500, 1, 'First', '2030-01-01T12:00:00Z'),
+        (902, 500, 1, 'Second', '2030-01-02T12:00:00Z'),
+        (903, 500, 1, 'Third', '2030-01-03T12:00:00Z');
+    `);
+
+    const firstPage = await request(app)
+      .get("/tasks/500/comments")
+      .query({ limit: 2 })
+      .set("Cookie", `sid=${sessionTokens.member}`);
+
+    await databasePool.query(`
+      INSERT INTO task_comments (id, task_id, author_id, body, created_at)
+      VALUES (904, 500, 1, 'Added later', '2030-01-04T12:00:00Z');
+    `);
+
+    const secondPage = await request(app)
+      .get("/tasks/500/comments")
+      .query({ limit: 2, cursor: firstPage.body.data.nextCursor })
+      .set("Cookie", `sid=${sessionTokens.member}`);
+
+    expect(firstPage.body.data.comments.map((comment: { id: string }) => comment.id)).toEqual([
+      "901",
+      "902",
+    ]);
+    expect(secondPage.body.data.comments.map((comment: { id: string }) => comment.id)).toEqual([
+      "903",
+      "904",
+    ]);
+    expect(secondPage.body.data.nextCursor).toBeNull();
   });
 
   it.each([
@@ -277,15 +550,25 @@ describe("task comment database contract", () => {
 
   it("makes nonexistent and cross-organization list failures indistinguishable and leaks no comments", async () => {
     await databasePool.query(`
-      INSERT INTO task_comments (task_id, author_id, body)
-      VALUES (500, 1, 'Organization 10 secret');
+      INSERT INTO task_comments (id, task_id, author_id, body, created_at)
+      VALUES
+        (901, 500, 1, 'Organization 10 secret one', '2030-01-01T12:00:00Z'),
+        (902, 500, 1, 'Organization 10 secret two', '2030-01-02T12:00:00Z');
     `);
+
+    const authorizedPage = await request(app)
+      .get("/tasks/500/comments")
+      .query({ limit: 1 })
+      .set("Cookie", `sid=${sessionTokens.member}`);
+    expect(authorizedPage.status).toBe(200);
+    expect(authorizedPage.body.data.nextCursor).toEqual(expect.any(String));
 
     const nonexistentResponse = await request(app)
       .get("/tasks/999/comments")
       .set("Cookie", `sid=${sessionTokens.otherOrganization}`);
     const crossTenantResponse = await request(app)
       .get("/tasks/500/comments")
+      .query({ limit: 1, cursor: authorizedPage.body.data.nextCursor })
       .set("Cookie", `sid=${sessionTokens.otherOrganization}`);
 
     expect(nonexistentResponse.status).toBe(404);
@@ -295,5 +578,23 @@ describe("task comment database contract", () => {
     expect(JSON.stringify(crossTenantResponse.body)).not.toContain(
       "Organization 10 secret",
     );
+  });
+
+  it("invalidates the session and leaks no data when organization membership is removed", async () => {
+    await databasePool.query(`
+      INSERT INTO task_comments (task_id, author_id, body)
+      VALUES (500, 1, 'Organization 10 secret');
+
+      DELETE FROM organization_memberships
+      WHERE organization_id = 10 AND user_id = 3;
+    `);
+
+    const response = await request(app)
+      .get("/tasks/500/comments")
+      .set("Cookie", `sid=${sessionTokens.member}`);
+
+    expect(response.status).toBe(401);
+    expect(response.body.error.code).toBe("AUTHENTICATION_REQUIRED");
+    expect(JSON.stringify(response.body)).not.toContain("Organization 10 secret");
   });
 });

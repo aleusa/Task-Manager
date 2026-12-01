@@ -3,12 +3,17 @@ import { Router } from "express";
 import type { RequestHandler } from "express";
 
 import type { CommentController } from "../controllers/comment.controller.js";
-import { validateBody, validateParams } from "../middleware/validate.js";
+import {
+  validateBody,
+  validateParams,
+  validateQuery,
+} from "../middleware/validate.js";
 import {
   commentTaskParamsSchema,
   type CommentTaskParams,
   createCommentSchema,
   type CreateCommentInput,
+  listCommentsQuerySchema,
 } from "../schemas/comment.schema.js";
 
 export function createCommentRouter(
@@ -29,6 +34,7 @@ export function createCommentRouter(
     "/tasks/:taskId/comments",
     authenticate,
     validateParams(commentTaskParamsSchema),
+    validateQuery(listCommentsQuerySchema),
     commentController.list,
   );
 

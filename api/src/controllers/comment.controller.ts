@@ -3,6 +3,7 @@ import type { RequestHandler } from "express";
 import type {
   CommentTaskParams,
   CreateCommentInput,
+  ListCommentsQuery,
 } from "../schemas/comment.schema.js";
 import type { CommentService } from "../services/comment.service.js";
 
@@ -23,11 +24,12 @@ export class CommentController {
   };
 
   list: RequestHandler<CommentTaskParams> = async (request, response) => {
-    const comments = await this.commentService.listComments(
+    const page = await this.commentService.listComments(
       request.auth,
       request.params.taskId,
+      request.query as unknown as ListCommentsQuery,
     );
 
-    response.status(200).json({ data: comments });
+    response.status(200).json({ data: page });
   };
 }

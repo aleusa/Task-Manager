@@ -11,6 +11,23 @@ export interface CommentRecord {
   createdAt: string;
 }
 
+export interface CommentPage {
+  comments: PaginatedCommentRecord[];
+  hasMore: boolean;
+}
+
+export interface CommentPageRequest {
+  limit: number;
+  after?: {
+    createdAt: string;
+    id: string;
+  };
+}
+
+export interface PaginatedCommentRecord extends CommentRecord {
+  cursorCreatedAt: string;
+}
+
 interface CommentRow extends QueryResultRow {
   id: string;
   taskId: string;
@@ -25,6 +42,7 @@ interface ListedCommentRow extends QueryResultRow {
   authorId: string | null;
   body: string | null;
   createdAt: Date | null;
+  cursorCreatedAt: string | null;
 }
 
 export class CommentRepository {
@@ -69,7 +87,8 @@ export class CommentRepository {
     taskId: string,
     organizationId: string,
     currentUserId: string,
-  ): Promise<CommentRecord[] | null> {
+    pageRequest: CommentPageRequest,
+  ): Promise<CommentPage | null> {
     const result = await this.database.query<ListedCommentRow>(
       `
         WITH accessible_task AS (
@@ -91,13 +110,29 @@ export class CommentRepository {
           accessible_task.id::text AS "taskId",
           comment.author_id::text AS "authorId",
           comment.body,
-          comment.created_at AS "createdAt"
+          comment.created_at AS "createdAt",
+          to_char(
+            comment.created_at AT TIME ZONE 'UTC',
+            'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'
+          ) AS "cursorCreatedAt"
         FROM accessible_task
         LEFT JOIN task_comments AS comment
           ON comment.task_id = accessible_task.id
+          AND (
+            $4::timestamptz IS NULL
+            OR (comment.created_at, comment.id) > ($4::timestamptz, $5::bigint)
+          )
         ORDER BY comment.created_at ASC, comment.id ASC
+        LIMIT $6
       `,
-      [taskId, organizationId, currentUserId],
+      [
+        taskId,
+        organizationId,
+        currentUserId,
+        pageRequest.after?.createdAt ?? null,
+        pageRequest.after?.id ?? null,
+        pageRequest.limit + 1,
+      ],
     );
 
     const firstRow = result.rows[0];
@@ -106,10 +141,16 @@ export class CommentRepository {
     }
 
     if (firstRow.id === null) {
-      return [];
+      return { comments: [], hasMore: false };
     }
 
-    return result.rows.map((row) => this.toListedCommentRecord(row));
+    const hasMore = result.rows.length > pageRequest.limit;
+    return {
+      comments: result.rows
+        .slice(0, pageRequest.limit)
+        .map((row) => this.toListedCommentRecord(row)),
+      hasMore,
+    };
   }
 
   private toCommentRecord(row: CommentRow): CommentRecord {
@@ -119,12 +160,13 @@ export class CommentRepository {
     };
   }
 
-  private toListedCommentRecord(row: ListedCommentRow): CommentRecord {
+  private toListedCommentRecord(row: ListedCommentRow): PaginatedCommentRecord {
     if (
       row.id === null ||
       row.authorId === null ||
       row.body === null ||
-      row.createdAt === null
+      row.createdAt === null ||
+      row.cursorCreatedAt === null
     ) {
       throw new Error("Accessible task returned an invalid comment record");
     }
@@ -135,6 +177,7 @@ export class CommentRepository {
       authorId: row.authorId,
       body: row.body,
       createdAt: row.createdAt.toISOString(),
+      cursorCreatedAt: row.cursorCreatedAt,
     };
   }
 }
